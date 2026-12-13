@@ -1,21 +1,31 @@
 """
-Bangla / English Voice Typer (Windows) — Language Toggle + Net & Mic Indicators + VAD + Live Wave
--------------------------------------------------------------------------------------------------
+Bangla / English Voice Typer (Windows)
+Glass UI + Resizable / Fullscreen + Net & Mic indicators + VAD + instant mic-removal detection
+-----------------------------------------------------------------------------------------------
 Install:
     pip install SpeechRecognition pyautogui pyperclip numpy sounddevice
 
 Run:
     python amar-kotha.py
+
+Keys:
+    F11  -> toggle full screen        Esc -> leave full screen
+    (The normal Windows maximize / resize buttons and window edges also work.)
 """
 
+import base64
+import ctypes
 import io
+import math
 import os
 import socket
+import struct
 import sys
 import threading
 import time
 import tkinter as tk
 import wave
+import zlib
 
 import numpy as np
 import pyautogui
@@ -23,8 +33,15 @@ import pyperclip
 import sounddevice as sd
 import speech_recognition as sr
 
+try:
+    import winreg  # Windows only - used for instant microphone plug/unplug detection
+except ImportError:
+    winreg = None
+
 pyautogui.FAILSAFE = False
 recognizer = sr.Recognizer()
+
+APP_VERSION = "v1.3.0"
 
 TARGET_RATE = 16000
 CHANNELS = 1
@@ -35,8 +52,19 @@ SPEECH_RMS_THRESHOLD = 0.015   # Adjust lower (e.g. 0.008) if soft speech isn't 
 SILENCE_HOLD_SECONDS = 0.75    # Send audio after speaking once silence lasts this long
 MAX_PHRASE_SECONDS = 7.0       # Max audio length per recognition request
 
+# Hardware watching
+MIC_POLL_SECONDS = 0.3         # how often the mic plug/unplug state is checked
+NET_POLL_SECONDS = 3.0         # how often internet state is checked
+STREAM_STALL_SECONDS = 1.5     # no audio callbacks for this long while listening => mic is gone
+
+# Window look
+WINDOW_ALPHA = 1.0             # Fully opaque window
+BASE_W, BASE_H = 340, 424      # design size; everything scales from this when you resize
+
 LANG_BN = "bn-BD"
 LANG_EN = "en-US"
+
+VIRTUAL_MIC_KEYWORDS = ("stereo mix", "vb-audio", "cable output", "virtual")
 
 active_rate = TARGET_RATE
 listening = False
@@ -50,6 +78,7 @@ selected_language = LANG_BN
 amp = 0.0
 amp_lock = threading.Lock()
 mic_check_lock = threading.Lock()
+audio_ctl_lock = threading.RLock()   # protects (re)initialising PortAudio / opening / closing the stream
 
 vad_lock = threading.Lock()
 recorded_frames = []
@@ -59,24 +88,23 @@ phrase_start_time = 0.0
 ready_audio_data = None
 
 audio_stream = None
+last_callback_time = 0.0
 
 # ---------------- colors / theme ----------------
-BG = "#1e1f26"
-CARD = "#262832"
-WAVE_BG = "#1b1d24"
-PILL_BG = "#1f212a"
-ACCENT = "#3b82f6"
-ACCENT_HOVER = "#2563eb"
-GREEN = "#2ecc71"
-GREEN_HOVER = "#27ae60"
-GREEN_ACTIVE = "#1e8449"
-RED = "#ff5c5c"
-RED_HOVER = "#e64545"
-RED_ACTIVE = "#c0392b"
-DARK_BTN = "#363947"
-DISABLED_BTN = "#2d2f3b"
-GRAY_TEXT = "#8b8d98"
-WHITE_TEXT = "#f2f2f5"
+BG = "#1a2030"
+GREEN = "#4ade80"
+RED = "#ef5350"
+GRAY_TEXT = "#94a3b8"
+WHITE_TEXT = "#f1f5f9"
+WAVE_IDLE = "#64748b"
+
+BG_TOP_RGB = (26, 32, 48)
+BG_BOT_RGB = (14, 17, 24)
+BTN_GREEN_RGB = (34, 197, 94)
+BTN_RED_RGB = (239, 83, 80)
+BTN_DARK_RGB = (62, 71, 90)
+BTN_OFF_RGB = (48, 54, 68)
+ACCENT_RGB = (59, 130, 246)
 
 
 def get_resource_path(relative_path):
@@ -86,6 +114,134 @@ def get_resource_path(relative_path):
     except Exception:
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
+
+
+def create_rounded_rect(canvas, x1, y1, x2, y2, radius=14, **kwargs):
+    r = min(radius, abs(x2 - x1) / 2, abs(y2 - y1) / 2)
+    points = [
+        x1 + r, y1,
+        x1 + r, y1,
+        x2 - r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
+# ---------------- glass / image helpers (pure numpy -> PNG, no Pillow needed) ----------------
+def _png_b64(arr):
+    """RGBA uint8 array (h, w, 4) -> base64 PNG bytes that tk.PhotoImage can load (with alpha)."""
+    h, w = arr.shape[:2]
+    raw = np.zeros((h, w * 4 + 1), dtype=np.uint8)
+    raw[:, 1:] = np.ascontiguousarray(arr).reshape(h, w * 4)
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw.tobytes(), 1))
+        + chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png)
+
+
+def _rr_sdf(w, h, r):
+    """Signed distance to a rounded rectangle (negative inside)."""
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    px = xs + 0.5 - w / 2.0
+    py = ys + 0.5 - h / 2.0
+    qx = np.abs(px) - (w / 2.0 - r)
+    qy = np.abs(py) - (h / 2.0 - r)
+    outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+    inside = np.minimum(np.maximum(qx, qy), 0.0)
+    return outside + inside - r
+
+
+def make_glass(w, h, r, tint=(255, 255, 255), a_top=0.14, a_bot=0.05,
+               border_top=0.40, border_bot=0.12, border_w=1.2):
+    """Translucent glass panel: soft vertical sheen + bright rim, anti-aliased rounded corners."""
+    w = max(6, int(w))
+    h = max(6, int(h))
+    r = max(1.0, min(float(r), w / 2.0, h / 2.0))
+    d = _rr_sdf(w, h, r)
+    outer = np.clip(0.5 - d, 0.0, 1.0)
+    inner = np.clip(0.5 - (d + border_w), 0.0, 1.0)
+    border = np.clip(outer - inner, 0.0, 1.0)
+    t = (np.arange(h, dtype=np.float32) / max(1, h - 1))[:, None]
+    fill_a = (a_top + (a_bot - a_top) * t) * inner
+    edge_a = (border_top + (border_bot - border_top) * t) * border
+    alpha = np.clip(fill_a + edge_a, 0.0, 1.0)
+    wsum = np.maximum(fill_a + edge_a, 1e-6)
+    out = np.empty((h, w, 4), dtype=np.uint8)
+    for c in range(3):
+        col = (tint[c] * fill_a + 255.0 * edge_a) / wsum
+        out[..., c] = np.clip(col, 0, 255).astype(np.uint8)
+    out[..., 3] = (alpha * 255).astype(np.uint8)
+    return out
+
+
+def make_circle(d, rgb, state):
+    """Flat solid circular button. state: 0 normal, 1 hover, 2 pressed, 3 disabled."""
+    d = max(8, int(d))
+    ys, xs = np.mgrid[0:d, 0:d].astype(np.float32)
+    px = xs + 0.5 - d / 2.0
+    py = ys + 0.5 - d / 2.0
+    dist = np.hypot(px, py) - d / 2.0
+    coverage = np.clip(0.5 - dist, 0.0, 1.0)
+
+    base = np.array(rgb, dtype=np.float32)
+    # Only a subtle color change on hover/press; no gloss, bevel, shadow, or 3D rim.
+    factor = {0: 1.0, 1: 1.06, 2: 0.90, 3: 0.72}[state]
+    color = np.clip(base * factor, 0, 255).astype(np.uint8)
+
+    out = np.empty((d, d, 4), dtype=np.uint8)
+    out[..., :3] = color
+    out[..., 3] = (coverage * 255).astype(np.uint8)
+    return out
+
+
+def make_background_array(w, h, factor):
+    """Dark gradient with soft colored glows (so the glass has something to sit on)."""
+    sw = int(math.ceil(w / factor)) + 1
+    sh = int(math.ceil(h / factor)) + 1
+    ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    t = (ys / max(1, sh - 1))[..., None]
+    top = np.array(BG_TOP_RGB, dtype=np.float32)
+    bot = np.array(BG_BOT_RGB, dtype=np.float32)
+    img = top + (bot - top) * t
+    m = float(max(sw, sh))
+    blobs = [
+        (0.16 * sw, 0.20 * sh, 0.55 * m, (40, 110, 235), 0.28),
+        (0.88 * sw, 0.82 * sh, 0.50 * m, (34, 197, 130), 0.20),
+        (0.82 * sw, 0.08 * sh, 0.30 * m, (140, 90, 240), 0.13),
+    ]
+    for bx, by, sigma, color, strength in blobs:
+        g = np.exp(-(((xs - bx) ** 2 + (ys - by) ** 2) / (2.0 * (sigma * 0.5) ** 2)))[..., None]
+        img = img + np.array(color, dtype=np.float32) * g * strength
+    img = img + np.random.uniform(-0.6, 0.6, img.shape).astype(np.float32)
+    out = np.empty((sh, sw, 4), dtype=np.uint8)
+    out[..., :3] = np.clip(img, 0, 255).astype(np.uint8)
+    out[..., 3] = 255
+    return out
+# ---------------- end image helpers ----------------
 
 
 def set_language(lang_code):
@@ -102,6 +258,18 @@ def get_language():
 def get_language_display_name(lang_code=None):
     code = lang_code or get_language()
     return "Bangla" if code == LANG_BN else "English"
+
+
+def get_sub_prompt(lang_code=None, is_listening=True):
+    code = lang_code or get_language()
+    if is_listening:
+        return "মুখে স্পষ্ট করে বলুন..." if code == LANG_BN else "Speak clearly into mic..."
+    return "মাইক বাটনে চাপ দিন" if code == LANG_BN else "Tap mic button to start"
+
+
+def get_mic_missing_prompt(lang_code=None):
+    code = lang_code or get_language()
+    return "অনুগ্রহ করে মাইক্রোফোন সংযোগ করুন" if code == LANG_BN else "Please connect the microphone"
 
 
 def set_amp(value):
@@ -127,6 +295,79 @@ def check_internet_connection(timeout=1.5):
     return False
 
 
+# ---------------- microphone presence ----------------
+MMDEVICES_CAPTURE = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+_PKEYS_NAME = (
+    "{a45c254e-df1c-4efd-8020-67d146a850e0},14",   # friendly name
+    "{a45c254e-df1c-4efd-8020-67d146a850e0},2",    # device description
+    "{b3f8fa53-0004-438e-9003-51a46e139bfc},6",    # adapter name
+)
+
+
+def _read_endpoint_name(endpoint_key):
+    try:
+        with winreg.OpenKey(endpoint_key, "Properties") as props:
+            for prop in _PKEYS_NAME:
+                try:
+                    value, _ = winreg.QueryValueEx(props, prop)
+                except OSError:
+                    continue
+                if isinstance(value, str) and value:
+                    return value
+    except OSError:
+        pass
+    return ""
+
+
+def list_active_capture_endpoints():
+    """
+    Instantly reflects plug / unplug: Windows updates each capture endpoint's DeviceState
+    (1 = active, 8 = unplugged, 4 = not present, 2 = disabled) the moment the mic is removed.
+    Returns a frozenset of active, non-virtual endpoint ids - or None if this isn't available.
+    """
+    if winreg is None:
+        return None
+    found = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, MMDEVICES_CAPTURE) as root_key:
+            index = 0
+            while True:
+                try:
+                    guid = winreg.EnumKey(root_key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(root_key, guid) as endpoint:
+                        state, _ = winreg.QueryValueEx(endpoint, "DeviceState")
+                        if (int(state) & 0xF) != 1:
+                            continue
+                        name = _read_endpoint_name(endpoint).lower()
+                    if any(k in name for k in VIRTUAL_MIC_KEYWORDS):
+                        continue
+                    found.append(guid)
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return frozenset(found)
+
+
+def refresh_audio_backend():
+    """
+    PortAudio caches the device list, so a removed / added mic is invisible to sounddevice until
+    it is re-initialised. Only safe while no stream is open.
+    """
+    with audio_ctl_lock:
+        if audio_stream is not None:
+            return
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception as e:
+            print("[Audio backend refresh warning]:", e, flush=True)
+
+
 def check_microphone_available():
     """Check if a real input device can actually open and read audio samples."""
     with mic_check_lock:
@@ -137,8 +378,7 @@ def check_microphone_available():
                 return False
 
             name = str(dev_info.get("name") or "").lower()
-            virtual_keywords = ("stereo mix", "vb-audio", "cable output", "virtual")
-            if any(k in name for k in virtual_keywords):
+            if any(k in name for k in VIRTUAL_MIC_KEYWORDS):
                 return False
 
             samplerate = int(dev_info.get("default_samplerate") or TARGET_RATE)
@@ -156,55 +396,71 @@ def check_microphone_available():
             return False
 
 
-def set_ui_status(main_text, main_color, detail_text=None, detail_color=None):
-    def _apply():
-        if not running:
-            return
-        try:
-            status_label.config(text=main_text, fg=main_color)
-            dot_canvas.itemconfig(dot, fill=main_color)
-            if detail_text is not None:
-                detail_label.config(text=detail_text, fg=detail_color or GRAY_TEXT)
-        except tk.TclError:
-            pass
+# ---------------- UI state (everything the canvas draws comes from here) ----------------
+ui = {
+    "status": "Stopped",
+    "status_color": GRAY_TEXT,
+    "detail": "Bangla selected",
+    "detail_color": WHITE_TEXT,
+    "sub": "মাইক বাটনে চাপ দিন",
+    "net": None,          # None = checking, True = online, False = offline
+    "mic": None,          # None = checking, True = ready, False = missing / removed
+    "mic_removed": False,
+    "hover": None,
+    "pressed": None,
+}
 
+geo = {}            # filled by layout_static()
+images = {}         # keeps PhotoImage references alive
+wave_ids = []
+wave_level = 0.0
+wave_state = None
+dyn_pending = False
+layout_job = None
+
+
+def request_redraw():
+    global dyn_pending
+    if dyn_pending:
+        return
+    dyn_pending = True
     try:
-        root.after(0, _apply)
+        root.after(0, _run_dynamic)
     except Exception:
-        pass
+        dyn_pending = False
 
 
-def update_hardware_badges(online, has_mic):
-    def _apply():
-        if not running:
-            return
-        try:
-            if online:
-                net_badge_canvas.itemconfig(net_dot, fill=GREEN)
-                net_badge_label.config(text="Net: Online", fg=WHITE_TEXT)
-            else:
-                net_badge_canvas.itemconfig(net_dot, fill=RED)
-                net_badge_label.config(text="Net: Offline", fg=RED)
-
-            if has_mic:
-                mic_badge_canvas.itemconfig(mic_dot, fill=GREEN)
-                mic_badge_label.config(text="Mic: Ready", fg=WHITE_TEXT)
-                if not listening:
-                    mic_btn.set_enabled(True)
-            else:
-                mic_badge_canvas.itemconfig(mic_dot, fill=RED)
-                mic_badge_label.config(text="Mic: Missing", fg=RED)
-                if not listening:
-                    mic_btn.set_enabled(False)
-        except tk.TclError:
-            pass
-
-    try:
-        root.after(0, _apply)
-    except Exception:
-        pass
+def _run_dynamic():
+    global dyn_pending
+    dyn_pending = False
+    draw_dynamic()
 
 
+def set_ui_status(main_text, main_color, detail_text=None, detail_color=None, sub_text=None):
+    if not running:
+        return
+    ui["status"] = main_text
+    ui["status_color"] = main_color
+    if detail_text is not None:
+        ui["detail"] = detail_text
+        ui["detail_color"] = detail_color or WHITE_TEXT
+    if sub_text is not None:
+        ui["sub"] = sub_text
+    request_redraw()
+
+
+def set_net_state(online):
+    ui["net"] = bool(online)
+    request_redraw()
+
+
+def set_mic_state(ok, removed=False):
+    ui["mic"] = bool(ok)
+    ui["mic_removed"] = bool(removed) and not ok
+    request_redraw()
+
+
+# ---------------- VAD / audio ----------------
 def reset_vad_buffer():
     global recorded_frames, has_speech, last_speech_time, phrase_start_time
     with vad_lock:
@@ -261,7 +517,9 @@ def take_ready_audio_data():
 
 
 def audio_callback(indata, frames, time_info, status):
-    global has_speech, last_speech_time, phrase_start_time, ready_audio_data
+    global has_speech, last_speech_time, phrase_start_time, ready_audio_data, last_callback_time
+
+    last_callback_time = time.monotonic()
 
     if status:
         print("[Stream status]:", status, flush=True)
@@ -317,37 +575,45 @@ def _open_stream_with_rate(rate):
 
 
 def start_audio_stream():
-    global audio_stream, active_rate, mic_available
-    if audio_stream is not None:
-        return
-
-    reset_vad_buffer()
-    rates_to_try = [TARGET_RATE]
-    try:
-        dev_info = sd.query_devices(kind="input")
-        default_sr = int(dev_info.get("default_samplerate") or TARGET_RATE)
-        if default_sr not in rates_to_try:
-            rates_to_try.append(default_sr)
-    except Exception as e:
-        print("[Device query warning]:", e, flush=True)
-
-    for rate in rates_to_try:
-        try:
-            audio_stream = _open_stream_with_rate(rate)
-            active_rate = rate
-            mic_available = True
-            update_hardware_badges(net_available, True)
-            lang_name = get_language_display_name()
-            print(f"[Mic started] rate={active_rate} Hz, lang={get_language()}", flush=True)
-            set_ui_status("Listening", GREEN, f"Speak {lang_name} now...")
+    global audio_stream, active_rate, mic_available, last_callback_time
+    with audio_ctl_lock:
+        if audio_stream is not None:
             return
-        except Exception as e:
-            print(f"[Mic rate {rate} failed]:", e, flush=True)
-            audio_stream = None
 
-    mic_available = False
-    update_hardware_badges(net_available, False)
-    set_ui_status("Mic Error", RED, "Could not open microphone", RED)
+        reset_vad_buffer()
+        rates_to_try = [TARGET_RATE]
+        try:
+            dev_info = sd.query_devices(kind="input")
+            default_sr = int(dev_info.get("default_samplerate") or TARGET_RATE)
+            if default_sr not in rates_to_try:
+                rates_to_try.append(default_sr)
+        except Exception as e:
+            print("[Device query warning]:", e, flush=True)
+
+        for rate in rates_to_try:
+            try:
+                last_callback_time = time.monotonic()
+                audio_stream = _open_stream_with_rate(rate)
+                active_rate = rate
+                mic_available = True
+                set_mic_state(True)
+                lang_code = get_language()
+                lang_name = get_language_display_name(lang_code)
+                print(f"[Mic started] rate={active_rate} Hz, lang={lang_code}", flush=True)
+                set_ui_status(
+                    "Listening",
+                    GREEN,
+                    f"Speak {lang_name} clearly...",
+                    sub_text=get_sub_prompt(lang_code, True),
+                )
+                return
+            except Exception as e:
+                print(f"[Mic rate {rate} failed]:", e, flush=True)
+                audio_stream = None
+
+        mic_available = False
+        set_mic_state(False)
+        set_ui_status("No Mic", RED, get_mic_missing_prompt(), RED, "")
 
 
 def stop_audio_stream():
@@ -357,14 +623,19 @@ def stop_audio_stream():
         ready_audio_data = None
     reset_vad_buffer()
 
-    if audio_stream is not None:
-        try:
-            audio_stream.stop()
-            audio_stream.close()
-            print("[Mic stopped]", flush=True)
-        except Exception as e:
-            print("[Mic stop warning]:", e, flush=True)
-        audio_stream = None
+    with audio_ctl_lock:
+        if audio_stream is not None:
+            stream = audio_stream
+            audio_stream = None
+            try:
+                stream.stop()
+            except Exception as e:
+                print("[Mic stop warning]:", e, flush=True)
+            try:
+                stream.close()
+                print("[Mic stopped]", flush=True)
+            except Exception as e:
+                print("[Mic close warning]:", e, flush=True)
 
 
 def type_at_cursor(text):
@@ -396,36 +667,120 @@ def type_at_cursor(text):
         set_ui_status("Type Error", RED, f"Paste failed: {e}", RED)
 
 
-def monitor_loop():
-    """Checks real mic once at start and periodically checks internet status."""
-    global mic_available, net_available
+# ---------------- hardware monitors ----------------
+def handle_mic_lost(detail="Microphone removed from PC"):
+    """Show 'removed' immediately, stop everything, then check whether another mic can take over."""
+    global listening, mic_available
+    code = get_language()
+    listening = False
+    mic_available = False
+    set_amp(0.0)
 
-    mic_available = check_microphone_available()
-    net_available = check_internet_connection()
-    update_hardware_badges(net_available, mic_available)
+    # 1) tell the user right away
+    set_mic_state(False, removed=True)
+    set_ui_status("Mic Removed", RED, detail, RED, get_mic_missing_prompt(code))
+
+    # 2) clean up and see if some other microphone is still usable
+    stop_audio_stream()
+    refresh_audio_backend()
+    if check_microphone_available():
+        mic_available = True
+        set_mic_state(True)
+        set_ui_status(
+            "Mic Removed",
+            RED,
+            "Active microphone disconnected",
+            RED,
+            "অন্য মাইক পাওয়া গেছে, মাইক বাটনে চাপ দিন" if code == LANG_BN
+            else "Another microphone found - tap mic to start",
+        )
+
+
+def handle_mic_connected():
+    global mic_available
+    mic_available = True
+    set_mic_state(True)
+    if not listening:
+        set_ui_status(
+            "Stopped",
+            GRAY_TEXT,
+            "Microphone connected",
+            GREEN,
+            get_sub_prompt(get_language(), False),
+        )
+
+
+def mic_monitor_loop():
+    """Watches the microphone ~3 times per second so plug / unplug is shown immediately."""
+    global mic_available
+    last_ids = None
+    first = True
 
     while running:
-        for _ in range(40):  # ~4.0s interval
+        try:
+            ids = list_active_capture_endpoints()
+
+            if first:
+                first = False
+                last_ids = ids
+                ok = check_microphone_available()
+                mic_available = ok
+                set_mic_state(ok)
+            elif ids is not None:
+                if ids != last_ids:
+                    last_ids = ids
+                    if not ids:
+                        # every real microphone is gone
+                        handle_mic_lost()
+                    elif not listening:
+                        refresh_audio_backend()
+                        ok = check_microphone_available()
+                        if ok and not mic_available:
+                            handle_mic_connected()
+                        elif not ok:
+                            mic_available = False
+                            set_mic_state(False)
+            else:
+                # Fallback (no Windows registry): re-scan devices once a second
+                if not listening and audio_stream is None:
+                    refresh_audio_backend()
+                    ok = check_microphone_available()
+                    if ok and not mic_available:
+                        handle_mic_connected()
+                    elif not ok and mic_available:
+                        handle_mic_lost()
+                    time.sleep(0.7)
+
+            # The stream itself died or stalled while listening (device yanked)
+            if listening and audio_stream is not None and running:
+                try:
+                    dead = not audio_stream.active
+                except Exception:
+                    dead = True
+                if not dead and (time.monotonic() - last_callback_time) > STREAM_STALL_SECONDS:
+                    dead = True
+                if dead:
+                    handle_mic_lost("Active microphone disconnected")
+        except Exception as e:
+            print("[Mic monitor error]:", repr(e), flush=True)
+
+        time.sleep(MIC_POLL_SECONDS)
+
+
+def net_monitor_loop():
+    global net_available
+    while running:
+        net_available = check_internet_connection()
+        set_net_state(net_available)
+        for _ in range(int(NET_POLL_SECONDS / 0.1)):
             if not running:
                 return
             time.sleep(0.1)
 
-        net_available = check_internet_connection()
-        if not listening:
-            try:
-                dev_info = sd.query_devices(kind="input")
-                has_dev = int(dev_info.get("max_input_channels") or 0) > 0
-                name = str(dev_info.get("name") or "").lower()
-                virtual_keywords = ("stereo mix", "vb-audio", "cable output", "virtual")
-                if not has_dev or any(k in name for k in virtual_keywords):
-                    mic_available = False
-            except Exception:
-                mic_available = False
-
-        update_hardware_badges(net_available, mic_available)
-
 
 def process_loop():
+    global listening
+
     """Waits for complete spoken phrases detected by VAD and transcribes selected language."""
     while running:
         if not listening:
@@ -449,31 +804,70 @@ def process_loop():
             text = recognizer.recognize_google(audio_data, language=lang_code)
             print(f"[Recognized ({lang_code})]:", text, flush=True)
             if text and listening and running:
-                set_ui_status("Listening", GREEN, f"Typed ({lang_name}): {text}", WHITE_TEXT)
+                set_ui_status(
+                    "Listening",
+                    GREEN,
+                    f"Typed ({lang_name}): {text}",
+                    WHITE_TEXT,
+                    get_sub_prompt(lang_code, True),
+                )
                 type_at_cursor(text + " ")
         except sr.UnknownValueError:
             print(f"[STT ({lang_code})]: UnknownValueError", flush=True)
             if listening and running:
-                set_ui_status("Listening", GREEN, f"Speak {lang_name} clearly...")
+                set_ui_status(
+                    "Listening",
+                    GREEN,
+                    f"Speak {lang_name} clearly...",
+                    sub_text=get_sub_prompt(lang_code, True),
+                )
         except sr.RequestError as e:
             print("[STT RequestError]:", e, flush=True)
-            set_ui_status("API Error", RED, f"Network/Google STT error: {e}", RED)
+            if not mic_available:
+                listening = False
+                set_mic_state(False)
+                set_ui_status("No Mic", RED, get_mic_missing_prompt(), RED, "")
+            else:
+                set_ui_status("API Error", RED, f"Network/Google STT error: {e}", RED)
             time.sleep(1.5)
         except Exception as e:
             print("[STT Error]:", repr(e), flush=True)
-            set_ui_status("Error", RED, f"{e}", RED)
+            if not mic_available:
+                listening = False
+                set_mic_state(False)
+                set_ui_status("No Mic", RED, get_mic_missing_prompt(), RED, "")
+            else:
+                set_ui_status("Error", RED, f"{e}", RED)
             time.sleep(1)
 
 
-# ---------------- Main Window ----------------
+# ---------------- Main Window (native frame => resize / maximize / full screen work) ----------------
+try:  # crisp text on high-DPI screens
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
 root = tk.Tk()
 root.title("Bangla / English Voice Typer")
-root.geometry("320x378")
-root.minsize(295, 365)
 root.configure(bg=BG)
+root.resizable(True, True)
+
+try:
+    _dpi_k = max(1.0, root.winfo_fpixels("1i") / 96.0)
+except Exception:
+    _dpi_k = 1.0
+root.geometry(f"{int(BASE_W * _dpi_k)}x{int(BASE_H * _dpi_k)}")
+root.minsize(int(280 * _dpi_k), int(360 * _dpi_k))
 
 # Keep window above normal windows when switching apps
 root.attributes("-topmost", True)
+try:
+    root.attributes("-alpha", WINDOW_ALPHA)
+except Exception:
+    pass
 
 
 def keep_on_top():
@@ -482,7 +876,6 @@ def keep_on_top():
             root.attributes("-topmost", True)
         except Exception:
             pass
-    if running:
         root.after(1500, keep_on_top)
 
 
@@ -494,296 +887,33 @@ try:
 except Exception:
     pass
 
-card = tk.Frame(root, bg=CARD)
-card.pack(fill="both", expand=True, padx=14, pady=14)
 
-# ---------------- Hardware Indicators (Net & Mic) ----------------
-badge_row = tk.Frame(card, bg=CARD)
-badge_row.pack(pady=(10, 2))
+def _colorref(rgb):
+    r, g, b = rgb
+    return (b << 16) | (g << 8) | r
 
 
-def make_indicator_pill(parent, initial_text):
-    pill = tk.Frame(
-        parent,
-        bg=PILL_BG,
-        highlightthickness=1,
-        highlightbackground="#343746",
-        padx=8,
-        pady=3,
-    )
-    pill.pack(side="left", padx=4)
+def apply_windows_chrome():
+    """Dark title bar that matches the glass theme (Windows 10/11, ignored elsewhere)."""
+    try:
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        dwm = ctypes.windll.dwmapi
 
-    dot_c = tk.Canvas(pill, width=8, height=8, bg=PILL_BG, highlightthickness=0)
-    dot_c.pack(side="left", padx=(0, 5))
-    dot_id = dot_c.create_oval(1, 1, 7, 7, fill=GRAY_TEXT, outline="")
+        def set_attr(attr, value):
+            v = ctypes.c_int(value)
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
 
-    lbl = tk.Label(
-        pill,
-        text=initial_text,
-        font=("Segoe UI", 8, "bold"),
-        fg=GRAY_TEXT,
-        bg=PILL_BG,
-    )
-    lbl.pack(side="left")
-    return dot_c, dot_id, lbl
+        set_attr(20, 1)                                  # immersive dark mode
+        set_attr(19, 1)                                  # same flag on older Windows 10 builds
+        set_attr(35, _colorref(BG_TOP_RGB))              # caption color (Windows 11)
+        set_attr(36, _colorref((241, 245, 249)))         # caption text color
+        set_attr(34, _colorref(BG_TOP_RGB))             # blend native border into background
+    except Exception:
+        pass
 
 
-net_badge_canvas, net_dot, net_badge_label = make_indicator_pill(badge_row, "Net: Checking")
-mic_badge_canvas, mic_dot, mic_badge_label = make_indicator_pill(badge_row, "Mic: Checking")
-
-# ---------------- Language Selector (বাংলা / EN) ----------------
-lang_box = tk.Frame(
-    card,
-    bg=PILL_BG,
-    highlightthickness=1,
-    highlightbackground="#343746",
-    padx=3,
-    pady=3,
-)
-lang_box.pack(pady=(8, 4))
-
-bn_btn = tk.Button(
-    lang_box,
-    text="বাংলা",
-    font=("Nirmala UI", 9, "bold"),
-    bd=0,
-    relief="flat",
-    padx=14,
-    pady=3,
-    cursor="hand2",
-)
-en_btn = tk.Button(
-    lang_box,
-    text="EN",
-    font=("Segoe UI", 9, "bold"),
-    bd=0,
-    relief="flat",
-    padx=16,
-    pady=3,
-    cursor="hand2",
-)
-
-
-def select_language(lang_code):
-    set_language(lang_code)
-    is_bn = lang_code == LANG_BN
-
-    bn_btn.config(
-        bg=ACCENT if is_bn else PILL_BG,
-        fg="white" if is_bn else GRAY_TEXT,
-        activebackground=ACCENT_HOVER if is_bn else DARK_BTN,
-        activeforeground="white",
-    )
-    en_btn.config(
-        bg=ACCENT if not is_bn else PILL_BG,
-        fg="white" if not is_bn else GRAY_TEXT,
-        activebackground=ACCENT_HOVER if not is_bn else DARK_BTN,
-        activeforeground="white",
-    )
-
-    lang_name = get_language_display_name(lang_code)
-    if listening:
-        set_ui_status("Listening", GREEN, f"Speak {lang_name} now...")
-    else:
-        set_ui_status("Stopped", GRAY_TEXT, f"{lang_name} selected • Tap mic")
-
-
-bn_btn.config(command=lambda: select_language(LANG_BN))
-en_btn.config(command=lambda: select_language(LANG_EN))
-bn_btn.pack(side="left", padx=(0, 2))
-en_btn.pack(side="left", padx=(2, 0))
-select_language(LANG_BN)
-
-# Status row: animated dot + text
-status_row = tk.Frame(card, bg=CARD)
-status_row.pack(pady=(6, 2))
-
-dot_canvas = tk.Canvas(status_row, width=14, height=14, bg=CARD, highlightthickness=0)
-dot_canvas.pack(side="left", padx=(0, 8))
-dot = dot_canvas.create_oval(2, 2, 12, 12, fill=GRAY_TEXT, outline="")
-
-status_label = tk.Label(
-    status_row,
-    text="Stopped",
-    font=("Segoe UI", 13, "bold"),
-    fg=GRAY_TEXT,
-    bg=CARD,
-)
-status_label.pack(side="left")
-
-detail_label = tk.Label(
-    card,
-    text="Bangla selected • Tap mic",
-    font=("Segoe UI", 9),
-    fg=GRAY_TEXT,
-    bg=CARD,
-    wraplength=250,
-)
-detail_label.pack(pady=(1, 10))
-
-# ---------------- Sound Wave Bar ----------------
-wave_w = 252
-wave_h = 64
-wave_canvas = tk.Canvas(
-    card,
-    width=wave_w,
-    height=wave_h,
-    bg=WAVE_BG,
-    highlightthickness=1,
-    highlightbackground="#343746",
-)
-wave_canvas.pack(pady=(0, 14))
-
-bars = 20
-gap = 4
-bar_w = (wave_w - gap * (bars + 1)) / bars
-wave_items = [
-    wave_canvas.create_rectangle(0, 0, 0, 0, fill=GREEN, width=0)
-    for _ in range(bars)
-]
-levels = [0.0] * bars
-
-
-def draw_wave():
-    if not running:
-        return
-
-    target = get_amp() if listening else 0.0
-    levels.pop(0)
-    levels.append(target)
-
-    bar_color = GREEN if listening else "#3f4252"
-    center_y = wave_h / 2
-
-    for i, val in enumerate(levels):
-        h = max(6.0, val * (wave_h - 14))
-        x1 = gap + i * (bar_w + gap)
-        y1 = center_y - h / 2
-        wave_canvas.coords(wave_items[i], x1, y1, x1 + bar_w, y1 + h)
-        wave_canvas.itemconfig(wave_items[i], fill=bar_color)
-
-    root.after(40, draw_wave)
-
-
-class CircleIconButton:
-    def __init__(self, parent, icon, bg, hover_bg, active_bg, command, size=54, font_size=18):
-        self.command = command
-        self.bg = bg
-        self.hover_bg = hover_bg
-        self.active_bg = active_bg
-        self.size = size
-        self.enabled = True
-
-        self.canvas = tk.Canvas(
-            parent,
-            width=size,
-            height=size,
-            bg=CARD,
-            highlightthickness=0,
-            cursor="hand2",
-        )
-        pad = 2
-        self.oval = self.canvas.create_oval(
-            pad, pad, size - pad, size - pad, fill=bg, outline=""
-        )
-        self.text_id = self.canvas.create_text(
-            size / 2,
-            size / 2 + 1,
-            text=icon,
-            fill="white",
-            font=("Segoe UI", font_size, "bold"),
-        )
-
-        self.canvas.bind("<Enter>", self._on_enter)
-        self.canvas.bind("<Leave>", self._on_leave)
-        self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
-
-    def set_enabled(self, enabled):
-        self.enabled = enabled
-        if enabled:
-            self.canvas.config(cursor="hand2")
-            self.canvas.itemconfig(self.oval, fill=self.bg)
-            self.canvas.itemconfig(self.text_id, fill="white")
-        else:
-            self.canvas.config(cursor="arrow")
-            self.canvas.itemconfig(self.oval, fill=DISABLED_BTN)
-            self.canvas.itemconfig(self.text_id, fill=GRAY_TEXT)
-
-    def set_style(self, icon=None, bg=None, hover_bg=None, active_bg=None):
-        if icon is not None:
-            self.canvas.itemconfig(self.text_id, text=icon)
-        if bg is not None:
-            self.bg = bg
-            if self.enabled:
-                self.canvas.itemconfig(self.oval, fill=bg)
-        if hover_bg is not None:
-            self.hover_bg = hover_bg
-        if active_bg is not None:
-            self.active_bg = active_bg
-
-    def _on_enter(self, _event):
-        if self.enabled:
-            self.canvas.itemconfig(self.oval, fill=self.hover_bg)
-
-    def _on_leave(self, _event):
-        if self.enabled:
-            self.canvas.itemconfig(self.oval, fill=self.bg)
-
-    def _on_press(self, _event):
-        if self.enabled:
-            self.canvas.itemconfig(self.oval, fill=self.active_bg)
-            self.canvas.move(self.text_id, 0, 1)
-
-    def _on_release(self, event):
-        if not self.enabled:
-            return
-        self.canvas.move(self.text_id, 0, -1)
-        inside = 0 <= event.x <= self.size and 0 <= event.y <= self.size
-        self.canvas.itemconfig(self.oval, fill=self.hover_bg if inside else self.bg)
-        if inside and callable(self.command):
-            self.command()
-
-
-def _begin_listening_worker():
-    global listening, mic_available
-    has_mic = check_microphone_available()
-    mic_available = has_mic
-    update_hardware_badges(net_available, has_mic)
-
-    if not has_mic:
-        listening = False
-
-        def _reset_ui():
-            mic_btn.set_style(icon="🎤", bg=GREEN, hover_bg=GREEN_HOVER, active_bg=GREEN_ACTIVE)
-            mic_btn.set_enabled(False)
-            set_ui_status("No Mic", RED, "Connect a microphone first", RED)
-
-        try:
-            root.after(0, _reset_ui)
-        except Exception:
-            pass
-        return
-
-    start_audio_stream()
-
-
-def toggle_listening():
-    global listening
-    if not listening and not mic_available:
-        set_ui_status("No Mic", RED, "Connect a microphone first", RED)
-        return
-
-    listening = not listening
-    lang_name = get_language_display_name()
-    if listening:
-        mic_btn.set_style(icon="⏹", bg=RED, hover_bg=RED_HOVER, active_bg=RED_ACTIVE)
-        set_ui_status("Listening", GREEN, f"Starting {lang_name} mic...")
-        threading.Thread(target=_begin_listening_worker, daemon=True).start()
-    else:
-        stop_audio_stream()
-        mic_btn.set_style(icon="🎤", bg=GREEN, hover_bg=GREEN_HOVER, active_bg=GREEN_ACTIVE)
-        set_ui_status("Stopped", GRAY_TEXT, f"{lang_name} selected • Tap mic")
+root.update_idletasks()
+apply_windows_chrome()
 
 
 def quit_script():
@@ -795,40 +925,477 @@ def quit_script():
         root.destroy()
     except Exception:
         pass
-    sys.exit(0)
 
 
-btn_row = tk.Frame(card, bg=CARD)
-btn_row.pack(pady=(2, 6))
+def toggle_fullscreen(_event=None):
+    try:
+        root.attributes("-fullscreen", not bool(root.attributes("-fullscreen")))
+    except Exception:
+        pass
+    return "break"
 
-mic_btn = CircleIconButton(
-    btn_row,
-    icon="🎤",
-    bg=GREEN,
-    hover_bg=GREEN_HOVER,
-    active_bg=GREEN_ACTIVE,
-    command=toggle_listening,
-    size=56,
-    font_size=19,
-)
-mic_btn.canvas.pack(side="left", padx=16)
 
-close_btn = CircleIconButton(
-    btn_row,
-    icon="✕",
-    bg=DARK_BTN,
-    hover_bg=RED_HOVER,
-    active_bg=RED_ACTIVE,
-    command=quit_script,
-    size=56,
-    font_size=16,
-)
-close_btn.canvas.pack(side="left", padx=16)
+def exit_fullscreen(_event=None):
+    try:
+        if root.attributes("-fullscreen"):
+            root.attributes("-fullscreen", False)
+    except Exception:
+        pass
+    return "break"
 
-root.protocol("WM_DELETE_WINDOW", quit_script)
+
+root.bind("<F11>", toggle_fullscreen)
+root.bind("<Escape>", exit_fullscreen)
+
+canvas = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0)
+canvas.pack(fill="both", expand=True)
+
+# Mini bars next to the status text (same look as before)
+MINI_BAR_OFFSETS = [-4, -8, -12, -7, -10, -5]
+
+# Sound wave: simple bars, shaped by this envelope and driven by the mic level (same as the classic look)
+BARS = 20
+ENVELOPE = [
+    0.15, 0.25, 0.45, 0.70, 0.45, 0.25, 0.15,
+    0.22, 0.55, 0.90, 1.00, 0.85, 0.55, 0.30,
+    0.18, 0.14, 0.22, 0.35, 0.65, 0.95, 0.80,
+    0.55, 0.35, 0.20, 0.14, 0.22, 0.40, 0.60,
+    0.40, 0.22, 0.14, 0.12, 0.10, 0.10, 0.10,
+]
+
+
+def make_photo(arr):
+    return tk.PhotoImage(master=root, data=_png_b64(arr).decode("ascii"))
+
+
+def cached(key, factory):
+    img = images.get(key)
+    if img is None:
+        img = factory()
+        images[key] = img
+    return img
+
+
+def make_background_photo(w, h):
+    factor = max(1, int(math.ceil(max(w, h) / 480.0)))
+    img = make_photo(make_background_array(w, h, factor))
+    return img.zoom(factor, factor) if factor > 1 else img
+
+
+# ---------------- static layer (background + glass panels), rebuilt on resize ----------------
+def layout_static():
+    global layout_job, wave_state
+    layout_job = None
+    w, h = canvas.winfo_width(), canvas.winfo_height()
+    if w < 80 or h < 80:
+        return
+
+    s = max(0.55, min(3.5, min(w / BASE_W, h / BASE_H)))
+    ox = (w - BASE_W * s) / 2.0
+    oy = (h - BASE_H * s) / 2.0
+
+    def X(u):
+        return ox + u * s
+
+    def Y(v):
+        return oy + v * s
+
+    canvas.delete("all")
+    images.clear()
+    wave_ids.clear()
+    wave_state = None
+
+    canvas.create_image(0, 0, image=cached("bg", lambda: make_background_photo(w, h)), anchor="nw")
+
+    # Main outer glass card removed: keep the app background clean and borderless.
+
+    # net / mic pills
+    pill_w, pill_h = int(130 * s), int(32 * s)
+    pill_img = cached("pill", lambda: make_photo(make_glass(
+        pill_w, pill_h, pill_h / 2.0, a_top=0.15, a_bot=0.06, border_top=0.42, border_bot=0.12)))
+    pills = {"net": (X(34), Y(26)), "mic": (X(176), Y(26))}
+    for px, py in pills.values():
+        canvas.create_image(px, py, image=pill_img, anchor="nw")
+
+    # language selector
+    lw, lh = int(190 * s), int(38 * s)
+    lx, ly = X(75), Y(76)
+    canvas.create_image(
+        lx, ly, anchor="nw",
+        image=cached("lang", lambda: make_photo(make_glass(
+            lw, lh, 13 * s, a_top=0.15, a_bot=0.06, border_top=0.42, border_bot=0.12))),
+    )
+    pad = 4 * s
+    half = (lw - 2 * pad) / 2.0
+    cached("lang_hl", lambda: make_photo(make_glass(
+        half, lh - 2 * pad, 10 * s, tint=ACCENT_RGB, a_top=0.95, a_bot=0.78,
+        border_top=0.55, border_bot=0.15)))
+
+    # sound wave panel (dark inset glass) + simple bars
+    ww, wh = int(276 * s), int(62 * s)
+    wx, wy = X(32), Y(232)
+    canvas.create_image(
+        wx, wy, anchor="nw",
+        image=cached("wavepanel", lambda: make_photo(make_glass(
+            ww, wh, 14 * s, tint=(6, 9, 16), a_top=0.55, a_bot=0.38,
+            border_top=0.30, border_bot=0.10))),
+    )
+    # Classic equal-width vertical bars, matching the earlier waveform appearance.
+    wave_gap = 4.0 * s
+    wave_bar_w = (ww - wave_gap * (BARS + 1)) / BARS
+    wcy = wy + wh / 2.0
+    for i in range(BARS):
+        x1 = wx + wave_gap + i * (wave_bar_w + wave_gap)
+        wave_ids.append(
+            canvas.create_rectangle(
+                x1, wcy - 3 * s, x1 + wave_bar_w, wcy + 3 * s,
+                fill=WAVE_IDLE, outline="", tags="wave"
+            )
+        )
+
+    geo.clear()
+    geo.update({
+        "s": s, "ox": ox, "oy": oy,
+        "pills": pills,
+        "lang": (lx, ly, lx + lw, ly + lh),
+        "lang_pad": pad, "lang_half": half,
+        "wave": {
+            "x0": wx + wave_gap,
+            "step": wave_bar_w + wave_gap,
+            "bar_w": wave_bar_w,
+            "cy": wcy,
+            "max_half": (wh - 14 * s) / 2.0,
+        },
+        "mic": (X(122), Y(348), 29 * s),
+        "close": (X(218), Y(348), 29 * s),
+    })
+    draw_dynamic()
+
+
+def on_canvas_configure(_event=None):
+    global layout_job
+    if layout_job is not None:
+        try:
+            root.after_cancel(layout_job)
+        except Exception:
+            pass
+    layout_job = root.after(40, layout_static)
+
+
+canvas.bind("<Configure>", on_canvas_configure)
+
+
+# ---------------- dynamic layer (text, dots, buttons) ----------------
+def draw_dynamic():
+    if not geo or not running:
+        return
+    try:
+        _draw_dynamic()
+    except tk.TclError:
+        pass
+
+
+def _draw_dynamic():
+    s, ox, oy = geo["s"], geo["ox"], geo["oy"]
+
+    def X(u):
+        return ox + u * s
+
+    def Y(v):
+        return oy + v * s
+
+    def fnt(family, px, weight="normal"):
+        return (family, -max(7, int(round(px * s))), weight)
+
+    canvas.delete("dyn")
+    listening_now = listening
+
+    # --- Net / Mic badges ---
+    net, mic = ui["net"], ui["mic"]
+    if net is None:
+        net_dot, net_fg, net_txt = GRAY_TEXT, GRAY_TEXT, "Net: Checking"
+    elif net:
+        net_dot, net_fg, net_txt = GREEN, WHITE_TEXT, "Net: Online"
+    else:
+        net_dot, net_fg, net_txt = RED, RED, "Net: Offline"
+
+    if mic is None:
+        mic_dot, mic_fg, mic_txt = GRAY_TEXT, GRAY_TEXT, "Mic: Checking"
+    elif mic:
+        mic_dot, mic_fg, mic_txt = GREEN, WHITE_TEXT, "Mic: Ready"
+    else:
+        mic_dot, mic_fg = RED, RED
+        mic_txt = "Mic: Removed" if ui["mic_removed"] else "Mic: Missing"
+
+    for key, dot_c, fg_c, txt in (("net", net_dot, net_fg, net_txt), ("mic", mic_dot, mic_fg, mic_txt)):
+        px, py = geo["pills"][key]
+        canvas.create_oval(px + 10 * s, py + 12 * s, px + 18 * s, py + 20 * s,
+                           fill=dot_c, outline="", tags="dyn")
+        canvas.create_text(px + 26 * s, py + 16 * s, text=txt, anchor="w", fill=fg_c,
+                           font=fnt("Segoe UI", 12, "bold"), tags="dyn")
+
+    # --- language selector highlight + labels ---
+    lx1, ly1, lx2, ly2 = geo["lang"]
+    pad, half = geo["lang_pad"], geo["lang_half"]
+    is_bn = get_language() == LANG_BN
+    hl_x = lx1 + pad + (0 if is_bn else half)
+    hl_img = images.get("lang_hl")
+    if hl_img is not None:
+        canvas.create_image(hl_x, ly1 + pad, image=hl_img, anchor="nw", tags="dyn")
+    mid_y = (ly1 + ly2) / 2.0
+    canvas.create_text(lx1 + pad + half / 2.0, mid_y, text="বাংলা",
+                       font=fnt("Nirmala UI", 14, "bold"),
+                       fill="white" if is_bn else GRAY_TEXT, tags="dyn")
+    canvas.create_text(lx1 + pad + half * 1.5, mid_y, text="EN",
+                       font=fnt("Segoe UI", 14, "bold"),
+                       fill=GRAY_TEXT if is_bn else "white", tags="dyn")
+
+    # --- status row: dot + text + mini bars ---
+    sy = Y(142)
+    tid = canvas.create_text(X(170), sy, text=ui["status"], font=fnt("Segoe UI", 20, "bold"),
+                             fill=ui["status_color"], tags="dyn")
+    bbox = canvas.bbox(tid)
+    if bbox:
+        tx1, _, tx2, _ = bbox
+        canvas.create_oval(tx1 - 20 * s, sy - 5.5 * s, tx1 - 9 * s, sy + 5.5 * s,
+                           fill=ui["status_color"], outline="", tags="dyn")
+        start_x = tx2 + 12 * s
+        for idx, half_h in enumerate(MINI_BAR_OFFSETS):
+            bx = start_x + idx * 4 * s
+            canvas.create_line(bx, sy + half_h * 0.65 * s, bx, sy - half_h * 0.65 * s,
+                               fill=WAVE_IDLE, width=max(1.0, 1.6 * s), capstyle="round", tags="dyn")
+
+    # --- detail + sub text ---
+    detail = ui["detail"]
+    if len(detail) > 90:
+        detail = detail[:87] + "..."
+    canvas.create_text(X(170), Y(162), text=detail, anchor="n", justify="center",
+                       width=int(286 * s), font=fnt("Segoe UI", 13),
+                       fill=ui["detail_color"], tags="dyn")
+    canvas.create_text(X(170), Y(204), text=ui["sub"], anchor="n", justify="center",
+                       width=int(286 * s), font=fnt("Nirmala UI", 12),
+                       fill=GRAY_TEXT, tags="dyn")
+
+    # --- buttons ---
+    mic_enabled = listening_now or ui["mic"] is not False
+    if listening_now:
+        _draw_button("mic", BTN_RED_RGB, "stop", True)
+    else:
+        _draw_button("mic", BTN_GREEN_RGB if mic_enabled else BTN_OFF_RGB, "mic", mic_enabled)
+    _draw_button("close", BTN_DARK_RGB, "close", True)
+
+    # --- footer ---
+    canvas.create_text(X(170), Y(400), text=f"{APP_VERSION} • Ready for Voice Typing • F11 Full screen",
+                       font=fnt("Segoe UI", 10), fill="#64748b", tags="dyn")
+
+
+def _draw_button(name, rgb, icon, enabled):
+    s = geo["s"]
+    cx, cy, r = geo[name]
+    if not enabled:
+        state = 3
+    elif ui["pressed"] == name:
+        state = 2
+    elif ui["hover"] == name:
+        state = 1
+    else:
+        state = 0
+    d = int(2 * r)
+    img = cached(("btn", rgb, state, d), lambda: make_photo(make_circle(d, rgb, state)))
+    canvas.create_image(cx, cy, image=img, anchor="center", tags="dyn")
+
+    off = 1.0 * s if state == 2 else 0.0
+    col = "white" if enabled else GRAY_TEXT
+    if icon == "stop":
+        create_rounded_rect(canvas, cx - 8 * s, cy - 8 * s + off, cx + 8 * s, cy + 8 * s + off,
+                            radius=3 * s, fill=col, outline="", tags="dyn")
+    elif icon == "mic":
+        create_rounded_rect(canvas, cx - 4.5 * s, cy - 11 * s + off, cx + 4.5 * s, cy + 2 * s + off,
+                            radius=4.5 * s, fill=col, outline="", tags="dyn")
+        canvas.create_arc(cx - 8.5 * s, cy - 7 * s + off, cx + 8.5 * s, cy + 7 * s + off,
+                          start=180, extent=180, style="arc", outline=col,
+                          width=max(1.5, 2.2 * s), tags="dyn")
+        canvas.create_line(cx, cy + 7 * s + off, cx, cy + 12 * s + off, fill=col,
+                           width=max(1.5, 2.2 * s), capstyle="round", tags="dyn")
+        canvas.create_line(cx - 5 * s, cy + 12 * s + off, cx + 5 * s, cy + 12 * s + off, fill=col,
+                           width=max(1.5, 2.2 * s), capstyle="round", tags="dyn")
+    elif icon == "close":
+        for sign in (1, -1):
+            canvas.create_line(cx - 7 * s, cy - 7 * s * sign + off, cx + 7 * s, cy + 7 * s * sign + off,
+                               fill=col, width=max(1.5, 2.4 * s), capstyle="round", tags="dyn")
+
+
+# ---------------- mouse handling on the canvas ----------------
+def hit_test(x, y):
+    if not geo:
+        return None
+    for name in ("mic", "close"):
+        cx, cy, r = geo[name]
+        if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
+            return name
+    lx1, ly1, lx2, ly2 = geo["lang"]
+    if lx1 <= x <= lx2 and ly1 <= y <= ly2:
+        return "lang_bn" if x < (lx1 + lx2) / 2.0 else "lang_en"
+    return None
+
+
+def on_canvas_motion(event):
+    hit = hit_test(event.x, event.y)
+    if hit != ui["hover"]:
+        ui["hover"] = hit
+        canvas.config(cursor="hand2" if hit else "")
+        request_redraw()
+
+
+def on_canvas_leave(_event):
+    if ui["hover"] is not None or ui["pressed"] is not None:
+        ui["hover"] = None
+        ui["pressed"] = None
+        canvas.config(cursor="")
+        request_redraw()
+
+
+def on_canvas_press(event):
+    ui["pressed"] = hit_test(event.x, event.y)
+    request_redraw()
+
+
+def on_canvas_release(event):
+    hit = hit_test(event.x, event.y)
+    pressed = ui["pressed"]
+    ui["pressed"] = None
+    request_redraw()
+    if not hit or hit != pressed:
+        return
+    if hit == "mic":
+        toggle_listening()
+    elif hit == "close":
+        quit_script()
+    elif hit == "lang_bn":
+        select_language(LANG_BN)
+    elif hit == "lang_en":
+        select_language(LANG_EN)
+
+
+canvas.bind("<Motion>", on_canvas_motion)
+canvas.bind("<Leave>", on_canvas_leave)
+canvas.bind("<ButtonPress-1>", on_canvas_press)
+canvas.bind("<ButtonRelease-1>", on_canvas_release)
+
+
+# ---------------- language / listening controls ----------------
+def select_language(lang_code):
+    set_language(lang_code)
+    lang_name = get_language_display_name(lang_code)
+
+    if listening:
+        set_ui_status(
+            "Listening",
+            GREEN,
+            f"Speak {lang_name} clearly...",
+            sub_text=get_sub_prompt(lang_code, True),
+        )
+    elif ui["mic"] is False:
+        # keep showing the missing / removed microphone message, just in the new language
+        set_ui_status(ui["status"], ui["status_color"], sub_text=get_mic_missing_prompt(lang_code))
+    else:
+        set_ui_status(
+            "Stopped",
+            GRAY_TEXT,
+            f"{lang_name} selected",
+            sub_text=get_sub_prompt(lang_code, False),
+        )
+
+
+def _begin_listening_worker():
+    global listening, mic_available
+    with audio_ctl_lock:
+        has_mic = check_microphone_available()
+        mic_available = has_mic
+
+        if not has_mic:
+            listening = False
+            set_mic_state(False, removed=ui["mic_removed"])
+            set_ui_status("No Mic", RED, get_mic_missing_prompt(), RED, "")
+            return
+
+        set_mic_state(True)
+        start_audio_stream()
+
+
+def toggle_listening():
+    global listening
+    if not listening and not mic_available:
+        set_ui_status("No Mic", RED, get_mic_missing_prompt(), RED, "")
+        return
+
+    listening = not listening
+    lang_name = get_language_display_name()
+    if listening:
+        set_ui_status(
+            "Listening",
+            GREEN,
+            f"Starting {lang_name} mic...",
+            sub_text=get_sub_prompt(get_language(), True),
+        )
+        threading.Thread(target=_begin_listening_worker, daemon=True).start()
+    else:
+        stop_audio_stream()
+        set_ui_status(
+            "Stopped",
+            GRAY_TEXT,
+            f"{lang_name} selected",
+            sub_text=get_sub_prompt(get_language(), False),
+        )
+
+
+# ---------------- classic sound wave (original bar style) ----------------
+# Each new microphone level enters from the right; existing bars shift left.
+wave_levels = [0.0] * BARS
+
+
+def draw_wave():
+    global wave_levels, wave_state
+
+    if not running:
+        return
+
+    try:
+        target = get_amp() if listening else 0.0
+        wave_levels.pop(0)
+        wave_levels.append(target)
+
+        g = geo.get("wave")
+        if g and wave_ids:
+            s = geo["s"]
+            if listening != wave_state:
+                wave_state = listening
+                color = GREEN if listening else WAVE_IDLE
+                for item in wave_ids:
+                    canvas.itemconfig(item, fill=color)
+
+            center_y = g["cy"]
+            for i, item in enumerate(wave_ids):
+                value = wave_levels[i]
+                height = max(6.0 * s, value * (g["max_half"] * 2.0))
+                x1 = g["x0"] + i * g["step"]
+                y1 = center_y - height / 2.0
+                canvas.coords(item, x1, y1, x1 + g["bar_w"], y1 + height)
+
+    except tk.TclError:
+        pass
+
+    root.after(40, draw_wave)
+
+
+def start_workers():
+    threading.Thread(target=mic_monitor_loop, daemon=True).start()
+    threading.Thread(target=net_monitor_loop, daemon=True).start()
+    threading.Thread(target=process_loop, daemon=True).start()
+
 
 if __name__ == "__main__":
-    threading.Thread(target=monitor_loop, daemon=True).start()
-    threading.Thread(target=process_loop, daemon=True).start()
+    select_language(LANG_BN)
+    root.after(80, start_workers)   # start threads once the Tk main loop is running
     draw_wave()
     root.mainloop()
