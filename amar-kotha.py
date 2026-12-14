@@ -1,5 +1,5 @@
 """
-Bangla / English Voice Typer (Windows)
+Bangla / English / Arabic Voice Typer (Windows)
 Glass UI + Resizable / Fullscreen + Net & Mic indicators + VAD + instant mic-removal detection
 -----------------------------------------------------------------------------------------------
 Install:
@@ -63,6 +63,7 @@ BASE_W, BASE_H = 340, 424      # design size; everything scales from this when y
 
 LANG_BN = "bn-BD"
 LANG_EN = "en-US"
+LANG_AR = "ar-SA"
 
 VIRTUAL_MIC_KEYWORDS = ("stereo mix", "vb-audio", "cable output", "virtual")
 
@@ -257,11 +258,17 @@ def get_language():
 
 def get_language_display_name(lang_code=None):
     code = lang_code or get_language()
-    return "Bangla" if code == LANG_BN else "English"
+    return {
+        LANG_BN: "Bangla",
+        LANG_EN: "English",
+        LANG_AR: "Arabic",
+    }.get(code, "English")
 
 
 def get_sub_prompt(lang_code=None, is_listening=True):
     code = lang_code or get_language()
+    if code == LANG_AR:
+        return "تحدث بوضوح في الميكروفون..." if is_listening else "اضغط على زر الميكروفون للبدء"
     if is_listening:
         return "মুখে স্পষ্ট করে বলুন..." if code == LANG_BN else "Speak clearly into mic..."
     return "মাইক বাটনে চাপ দিন" if code == LANG_BN else "Tap mic button to start"
@@ -269,6 +276,8 @@ def get_sub_prompt(lang_code=None, is_listening=True):
 
 def get_mic_missing_prompt(lang_code=None):
     code = lang_code or get_language()
+    if code == LANG_AR:
+        return "يرجى توصيل الميكروفون"
     return "অনুগ্রহ করে মাইক্রোফোন সংযোগ করুন" if code == LANG_BN else "Please connect the microphone"
 
 
@@ -692,7 +701,8 @@ def handle_mic_lost(detail="Microphone removed from PC"):
             "Active microphone disconnected",
             RED,
             "অন্য মাইক পাওয়া গেছে, মাইক বাটনে চাপ দিন" if code == LANG_BN
-            else "Another microphone found - tap mic to start",
+            else ("اضغط على زر الميكروفون للبدء" if code == LANG_AR
+                  else "Another microphone found - tap mic to start"),
         )
 
 
@@ -851,7 +861,7 @@ except Exception:
         pass
 
 root = tk.Tk()
-root.title("Bangla / English Voice Typer")
+root.title("Bangla / English / Arabic Voice Typer")
 root.configure(bg=BG)
 root.resizable(True, True)
 
@@ -1017,18 +1027,18 @@ def layout_static():
     for px, py in pills.values():
         canvas.create_image(px, py, image=pill_img, anchor="nw")
 
-    # language selector
-    lw, lh = int(190 * s), int(38 * s)
-    lx, ly = X(75), Y(76)
+    # language selector (three equal segments: Bangla, English, Arabic)
+    lw, lh = int(240 * s), int(38 * s)
+    lx, ly = X(50), Y(76)
     canvas.create_image(
         lx, ly, anchor="nw",
         image=cached("lang", lambda: make_photo(make_glass(
             lw, lh, 13 * s, a_top=0.15, a_bot=0.06, border_top=0.42, border_bot=0.12))),
     )
     pad = 4 * s
-    half = (lw - 2 * pad) / 2.0
+    third = (lw - 2 * pad) / 3.0
     cached("lang_hl", lambda: make_photo(make_glass(
-        half, lh - 2 * pad, 10 * s, tint=ACCENT_RGB, a_top=0.95, a_bot=0.78,
+        third, lh - 2 * pad, 10 * s, tint=ACCENT_RGB, a_top=0.95, a_bot=0.78,
         border_top=0.55, border_bot=0.15)))
 
     # sound wave panel (dark inset glass) + simple bars
@@ -1058,7 +1068,7 @@ def layout_static():
         "s": s, "ox": ox, "oy": oy,
         "pills": pills,
         "lang": (lx, ly, lx + lw, ly + lh),
-        "lang_pad": pad, "lang_half": half,
+        "lang_pad": pad, "lang_third": third,
         "wave": {
             "x0": wx + wave_gap,
             "step": wave_bar_w + wave_gap,
@@ -1136,19 +1146,22 @@ def _draw_dynamic():
 
     # --- language selector highlight + labels ---
     lx1, ly1, lx2, ly2 = geo["lang"]
-    pad, half = geo["lang_pad"], geo["lang_half"]
-    is_bn = get_language() == LANG_BN
-    hl_x = lx1 + pad + (0 if is_bn else half)
+    pad, third = geo["lang_pad"], geo["lang_third"]
+    lang_code = get_language()
+    selected_index = {LANG_BN: 0, LANG_EN: 1, LANG_AR: 2}.get(lang_code, 0)
+    hl_x = lx1 + pad + selected_index * third
     hl_img = images.get("lang_hl")
     if hl_img is not None:
         canvas.create_image(hl_x, ly1 + pad, image=hl_img, anchor="nw", tags="dyn")
     mid_y = (ly1 + ly2) / 2.0
-    canvas.create_text(lx1 + pad + half / 2.0, mid_y, text="বাংলা",
-                       font=fnt("Nirmala UI", 14, "bold"),
-                       fill="white" if is_bn else GRAY_TEXT, tags="dyn")
-    canvas.create_text(lx1 + pad + half * 1.5, mid_y, text="EN",
-                       font=fnt("Segoe UI", 14, "bold"),
-                       fill=GRAY_TEXT if is_bn else "white", tags="dyn")
+    labels = (("বাংলা", "Nirmala UI"), ("EN", "Segoe UI"), ("العربية", "Segoe UI"))
+    for index, (label, font_family) in enumerate(labels):
+        canvas.create_text(
+            lx1 + pad + third * (index + 0.5), mid_y, text=label,
+            font=fnt(font_family, 12 if index == 2 else 14, "bold"),
+            fill="white" if selected_index == index else GRAY_TEXT,
+            tags="dyn"
+        )
 
     # --- status row: dot + text + mini bars ---
     sy = Y(142)
@@ -1235,7 +1248,13 @@ def hit_test(x, y):
             return name
     lx1, ly1, lx2, ly2 = geo["lang"]
     if lx1 <= x <= lx2 and ly1 <= y <= ly2:
-        return "lang_bn" if x < (lx1 + lx2) / 2.0 else "lang_en"
+        pad, third = geo["lang_pad"], geo["lang_third"]
+        relative_x = x - (lx1 + pad)
+        if relative_x < third:
+            return "lang_bn"
+        if relative_x < third * 2:
+            return "lang_en"
+        return "lang_ar"
     return None
 
 
@@ -1275,6 +1294,8 @@ def on_canvas_release(event):
         select_language(LANG_BN)
     elif hit == "lang_en":
         select_language(LANG_EN)
+    elif hit == "lang_ar":
+        select_language(LANG_AR)
 
 
 canvas.bind("<Motion>", on_canvas_motion)

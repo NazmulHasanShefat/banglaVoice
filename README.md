@@ -1,3 +1,7 @@
+### Quick start
+[Quick start docs bangla](./docs/quick-start-bn.md)
+[Quick start docs English](./docs/quick-start-en.md)
+
 ### build command
 ```bash
 pyinstaller --noconfirm --onefile --windowed --name "AmarKotha" --icon "app_icon.ico" --add-data "app_icon.ico;." --collect-all sounddevice --collect-all speech_recognition amar-kotha.py
